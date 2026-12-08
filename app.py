@@ -38,7 +38,7 @@ MIN_PROFIT_PCT = 10.0
 MIN_PROFIT_SILVER = 3000
 MAX_BUY_PRICE = 5_000_000
 MIN_DAILY_VOLUME = 5
-MAX_PRICE_AGE_MIN = 180
+MAX_PRICE_AGE_MIN = 30
 
 # These coefficients assume Premium. Verify current in-game fees after patches.
 # Instant sale into an existing buy order: 4% sales tax.
