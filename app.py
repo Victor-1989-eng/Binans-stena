@@ -34,11 +34,11 @@ ALLOW_CAERLEON = True
 POLL_INTERVAL_SEC = 600
 
 # Deal filters
-MIN_PROFIT_PCT = 18.0
-MIN_PROFIT_SILVER = 15000
+MIN_PROFIT_PCT = 10.0
+MIN_PROFIT_SILVER = 3000
 MAX_BUY_PRICE = 5_000_000
-MIN_DAILY_VOLUME = 15
-MAX_PRICE_AGE_MIN = 45
+MIN_DAILY_VOLUME = 5
+MAX_PRICE_AGE_MIN = 180
 
 # These coefficients assume Premium. Verify current in-game fees after patches.
 # Instant sale into an existing buy order: 4% sales tax.
