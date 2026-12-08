@@ -425,7 +425,21 @@ def stage2_verify_liquidity(candidates):
         if not stats:
             continue
         if stats["daily_vol"] < MIN_DAILY_VOLUME:
+              verified = []
+    for deal in limited:
+        stats = history_map.get((deal["item_id"], deal["sell_city"], deal["quality"]))
+        if not stats:
             continue
+        if stats["daily_vol"] < MIN_DAILY_VOLUME:
+            continue
+        # --- ВСТАВИТЬ ЭТИ 2 СТРОКИ ---
+        if stats["avg_24h"] <= 0 or deal["sell_price"] > stats["avg_24h"] * 1.6:
+            continue
+        # ----------------------------
+        checked = dict(deal)
+        checked.update(stats)
+        verified.append(checked)
+        continue
         checked = dict(deal)
         checked.update(stats)
         verified.append(checked)
