@@ -1,246 +1,310 @@
-import os
-import re
-import time
 import html
+import os
 import threading
-from datetime import datetime, timezone, timedelta
+import time
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import requests
 from flask import Flask, jsonify
 
-# ================= CONFIG =================
+# ================= КОНФИГУРАЦИЯ =================
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
-# Albion Data Project region: Europe. Other options: west / east.
+# Europe по умолчанию. Можно задать AODP_REGION=west или east.
 AODP_REGION = os.environ.get("AODP_REGION", "europe").strip().lower()
+if AODP_REGION not in {"europe", "west", "east"}:
+    AODP_REGION = "europe"
 AODP_BASE = f"https://{AODP_REGION}.albion-online-data.com/api/v2/stats"
-CATALOG_URL = (
-    "https://raw.githubusercontent.com/ao-data/ao-bin-dumps/"
-    "master/formatted/items.json"
+
+CATALOG_URLS = (
+    "https://raw.githubusercontent.com/ao-data/ao-bin-dumps/master/formatted/items.json",
+    "https://raw.githubusercontent.com/broderickhyman/ao-bin-dumps/master/formatted/items.json",
 )
 
-CITIES = [
-    "Bridgewatch",
-    "Martlock",
-    "Lymhurst",
-    "Fort Sterling",
-    "Thetford",
-    "Caerleon",
-    "Black Market",
-]
-ALLOW_CAERLEON = True
-POLL_INTERVAL_SEC = 600
+POLL_INTERVAL_SEC = 300       # Пауза после полного сканирования: 5 минут
+MIN_PROFIT_SILVER = 5000      # Минимальная прибыль с 1 вещи после налога Black Market
+MIN_PROFIT_PCT = 12.0         # Минимальная рентабельность
+MIN_DAILY_VOLUME = 10         # Минимальный объём продаж за сутки по истории AODP
+MAX_PRICE_AGE_MIN = 60        # Максимальный возраст цены
+BATCH_MULTIPLIER = 3          # Сколько штук каждой позиции планируется за заход
+BM_TAX_MULTIPLIER = 0.96      # 4% налог: предполагается Premium
 
-# Deal filters
-MIN_PROFIT_PCT = 10.0
-MIN_PROFIT_SILVER = 3000
-MAX_BUY_PRICE = 5_000_000
-MIN_DAILY_VOLUME = 5
-MAX_PRICE_AGE_MIN = 30
-
-# These coefficients assume Premium. Verify current in-game fees after patches.
-# Instant sale into an existing buy order: 4% sales tax.
-TAX_INSTANT_SELL = 0.960
-# Sell order: 4% tax + 2.5% setup fee.
-TAX_SELL_ORDER = 0.935
-
-# Candidate verification limits
-MAX_CANDIDATES_FOR_HISTORY = 250
-HISTORY_BATCH_SIZE = 50
-PRICE_BATCH_SIZE = 100
-
-ALLOWED_TIERS = ("T4_", "T5_", "T6_", "T7_", "T8_")
-TRADEABLE_KEYWORDS = (
-    "_MAIN_", "_2H_", "_OFF_", "_HEAD_", "_ARMOR_", "_SHOES_",
-    "_BAG", "_CAPE", "_MOUNT_", "_POTION_", "_MEAL_",
-    "_PLANKS", "_METALBAR", "_LEATHER", "_CLOTH", "_STONEBLOCK",
-    "_ARTEFACT_",
+ALLOWED_TIERS = ("T4", "T5", "T6", "T7", "T8")
+ENCHANTABLE_KEYWORDS = (
+    "_MAIN_", "_2H_", "_OFF_",
+    "_HEAD_", "_ARMOR_", "_SHOES_",
+    "_BAG", "_CAPE",
 )
 EXCLUDED_KEYWORDS = (
-    "UNIQUE", "SKIN", "AVATAR", "FURNITURE", "DECORATION", "QUEST",
-    "TROPHY", "JOURNAL", "TREASURE", "VANITY", "TRASH", "CRYSTAL",
-    "ROYAL", "FACTION_TOKEN",
+    "UNIQUE", "SKIN", "AVATAR", "FURNITURE", "DECORATION",
+    "QUEST", "TROPHY", "JOURNAL", "TREASURE", "VANITY", "TRASH",
+    "CRYSTAL", "ROYAL", "FACTION_TOKEN", "AVALON",
 )
 
-# ================= APP / STATE =================
+# AODP документирует лимит 100 запросов/мин. Держим запас и отправляем
+# не чаще одного запроса примерно за 0.75 секунды.
+REQUEST_GAP_SEC = 0.75
+MAX_ITEMS_PER_REQUEST = 80
+REQUEST_TIMEOUT = 30
+
+# ================================================
 
 app = Flask(__name__)
 session = requests.Session()
-session.headers.update({
-    "User-Agent": "Albion-Market-Arbitrage-Bot/1.0",
-    "Accept": "application/json",
-    "Accept-Encoding": "gzip, deflate",
-})
+session.headers.update({"User-Agent": "Albion-Caerleon-Crafting-Scanner/1.0"})
 
-all_tradeable_items = []
+base_items_list = []
 item_names_ru = {}
 scan_lock = threading.Lock()
 
 status_info = {
     "status": "starting",
+    "region": AODP_REGION,
     "last_scan": "еще не запускался",
     "scan_duration_sec": 0,
-    "total_catalog_items": 0,
-    "last_signals_count": 0,
+    "base_items_count": 0,
+    "variants_scanned": 0,
+    "signals_found": 0,
     "last_error": None,
-    "region": AODP_REGION,
-}
-
-CITY_RU = {
-    "Bridgewatch": "Bridgewatch",
-    "Martlock": "Martlock",
-    "Lymhurst": "Lymhurst",
-    "Fort Sterling": "Fort Sterling",
-    "Thetford": "Thetford",
-    "Caerleon": "⚠️ Caerleon",
-    "Black Market": "☠️ Black Market (Caerleon)",
-}
-
-QUAL_NAMES = {
-    1: "Обычное",
-    2: "Хорошее",
-    3: "Выдающееся",
-    4: "Превосходное",
-    5: "Шедевр",
 }
 
 
-# ================= HTTP HELPERS =================
+def get_enchant_material_count(base_item_id):
+    """Количество материала на одно улучшение согласно исходным настройкам пользователя."""
+    if "_2H_" in base_item_id:
+        return 384
+    if "_MAIN_" in base_item_id:
+        return 288
+    if "_ARMOR_" in base_item_id or "_BAG" in base_item_id:
+        return 192
+    if any(tag in base_item_id for tag in ("_HEAD_", "_SHOES_", "_OFF_", "_CAPE")):
+        return 96
+    return 0
 
-def api_get(url, params=None, timeout=35, retries=3):
-    """GET with respectful retry/backoff for AODP rate limits."""
+
+def build_variant_id(base_id, enchant_level):
+    return base_id if enchant_level == 0 else f"{base_id}@{enchant_level}"
+
+
+def load_catalog():
+    """Загружает каталог предметов, оставляет базовые зачаровываемые вещи T4-T8."""
+    global base_items_list, item_names_ru
+    last_error = None
+
+    for url in CATALOG_URLS:
+        try:
+            print(f"[Catalog] Загружаю каталог: {url}")
+            response = session.get(url, timeout=45)
+            response.raise_for_status()
+            raw_items = response.json()
+            if not isinstance(raw_items, list):
+                raise ValueError("Каталог вернул неожиданный формат JSON (ожидался список)")
+
+            bases = set()
+            names = {}
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    continue
+                uid = entry.get("UniqueName")
+                if not uid or "@" in uid:
+                    continue
+                if uid.split("_")[0] not in ALLOWED_TIERS:
+                    continue
+                if any(bad in uid for bad in EXCLUDED_KEYWORDS):
+                    continue
+                if not any(good in uid for good in ENCHANTABLE_KEYWORDS):
+                    continue
+                if get_enchant_material_count(uid) == 0:
+                    continue
+
+                localized = entry.get("LocalizedNames") or {}
+                ru_name = localized.get("RU-RU") or localized.get("EN-US") or uid
+                bases.add(uid)
+                names[uid] = str(ru_name)
+
+            if not bases:
+                raise ValueError("После фильтрации каталог не содержит подходящих предметов")
+
+            base_items_list = sorted(bases)
+            item_names_ru = names
+            status_info["base_items_count"] = len(base_items_list)
+            print(f"[Catalog] Загружено базовых предметов: {len(base_items_list)}")
+            return
+        except Exception as exc:
+            last_error = exc
+            print(f"[Catalog Error] Не удалось загрузить {url}: {exc}")
+
+    raise RuntimeError(f"Не удалось загрузить каталог предметов: {last_error}")
+
+
+def build_url_batches(items_list, max_items=MAX_ITEMS_PER_REQUEST):
+    """Разбивает ID на пачки, чтобы не превышать разумный размер URL/API-запроса."""
+    return [items_list[i:i + max_items] for i in range(0, len(items_list), max_items)]
+
+
+def request_json(url, params=None, timeout=REQUEST_TIMEOUT, retries=3):
+    """GET с обработкой 429 и временных сетевых ошибок."""
+    last_error = None
     for attempt in range(retries):
-        response = session.get(url, params=params, timeout=timeout)
-        if response.status_code != 429:
+        try:
+            response = session.get(url, params=params, timeout=timeout)
+            if response.status_code == 429:
+                reset = response.headers.get("RateLimit-Reset") or response.headers.get("ratelimit-reset")
+                wait_seconds = 30
+                if reset:
+                    try:
+                        wait_seconds = max(5, min(120, int(float(reset)) - int(time.time()) + 1))
+                    except (TypeError, ValueError):
+                        pass
+                print(f"[AODP] Лимит запросов (429), пауза {wait_seconds} сек.")
+                time.sleep(wait_seconds)
+                last_error = requests.HTTPError("AODP rate limit: HTTP 429")
+                continue
             response.raise_for_status()
-            return response
-
-        wait_seconds = 10 * (attempt + 1)
-        retry_after = response.headers.get("Retry-After")
-        reset_at = response.headers.get("RateLimit-Reset") or response.headers.get("ratelimit-reset")
-        if retry_after:
-            try:
-                wait_seconds = max(wait_seconds, int(float(retry_after)))
-            except ValueError:
-                pass
-        elif reset_at:
-            try:
-                wait_seconds = max(wait_seconds, int(float(reset_at) - time.time()) + 1)
-            except ValueError:
-                pass
-
-        if attempt == retries - 1:
-            response.raise_for_status()
-        print(f"[AODP] HTTP 429. Жду {wait_seconds} сек.")
-        time.sleep(min(max(wait_seconds, 2), 600))
-
-    raise RuntimeError("AODP request failed after retries")
+            return response.json()
+        except (requests.RequestException, ValueError) as exc:
+            last_error = exc
+            if attempt < retries - 1:
+                time.sleep(min(5 * (attempt + 1), 15))
+    raise RuntimeError(f"Ошибка запроса AODP: {last_error}")
 
 
-def parse_aodp_time(value):
-    if value is None or str(value).startswith("0001-01-01"):
+def parse_time(value):
+    if not value or str(value).startswith("0001-01-01"):
         return None
     try:
-        # AODP normally returns ISO timestamps; accept Unix timestamps too.
-        if isinstance(value, (int, float)):
-            return datetime.fromtimestamp(value, tz=timezone.utc)
         dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except (TypeError, ValueError, OverflowError, OSError):
+    except (TypeError, ValueError):
         return None
 
 
-def age_minutes(dt, now_utc):
+def age_minutes(date_value, now_utc):
+    dt = parse_time(date_value)
     if not dt:
-        return 999999
+        return 9999
     return max(0, int((now_utc - dt).total_seconds() / 60))
 
 
-# ================= ITEM CATALOG =================
+def fetch_materials_prices():
+    """Получает актуальные минимальные sell-цены рун, душ и реликвий в Caerleon."""
+    material_ids = [f"{tier}_{kind}" for tier in ALLOWED_TIERS for kind in ("RUNE", "SOUL", "RELIC")]
+    url = f"{AODP_BASE}/prices/{','.join(material_ids)}.json"
+    rows = request_json(url, params={"locations": "Caerleon"}, timeout=25)
+    now_utc = datetime.now(timezone.utc)
+    materials = {}
 
-def is_valid_tradeable_item(unique_name):
-    """Keep selected tradable item families and discard cosmetic/junk entries."""
-    if not isinstance(unique_name, str) or not unique_name.startswith(ALLOWED_TIERS):
-        return False
-    if "@4" in unique_name:
-        return False
-    if any(bad in unique_name for bad in EXCLUDED_KEYWORDS):
-        return False
-    return any(good in unique_name for good in TRADEABLE_KEYWORDS)
-
-
-def load_full_game_catalog():
-    global all_tradeable_items, item_names_ru
-
-    print("[Catalog] Скачиваю каталог предметов Albion Online...")
-    response = api_get(CATALOG_URL, timeout=60, retries=3)
-    raw_items = response.json()
-    if isinstance(raw_items, dict):
-        raw_items = raw_items.get("items", raw_items.get("data", []))
-    if not isinstance(raw_items, list):
-        raise ValueError("Неожиданный формат каталога items.json")
-
-    catalog = set()
-    names = {}
-    for entry in raw_items:
-        if not isinstance(entry, dict):
+    for row in rows:
+        if row.get("city") != "Caerleon":
             continue
-        uid = entry.get("UniqueName")
-        if not uid or not is_valid_tradeable_item(uid):
-            continue
-
-        localized = entry.get("LocalizedNames") or {}
-        ru_name = localized.get("RU-RU") or localized.get("EN-US") or uid
-        tier_match = re.match(r"^(T\d)", uid)
-        tier = tier_match.group(1) if tier_match else ""
-        enchant = f".{uid.split('@', 1)[1]}" if "@" in uid else ""
-        names[uid] = f"[{tier}{enchant}] {ru_name}"
-        catalog.add(uid)
-
-    if not catalog:
-        raise RuntimeError("Каталог загрузился, но после фильтров не осталось предметов")
-
-    all_tradeable_items = sorted(catalog)
-    item_names_ru = names
-    status_info["total_catalog_items"] = len(all_tradeable_items)
-    print(f"[Catalog] В работу принято {len(all_tradeable_items)} предметов.")
+        item_id = row.get("item_id", "")
+        price = int(row.get("sell_price_min") or 0)
+        age = age_minutes(row.get("sell_price_min_date"), now_utc)
+        parts = item_id.split("_")
+        if price > 0 and age <= MAX_PRICE_AGE_MIN and len(parts) == 2:
+            materials[(parts[0], parts[1])] = (price, age)
+    return materials
 
 
-def build_url_batches(items_list, max_items=PRICE_BATCH_SIZE, max_chars=3500):
-    batches, current, current_len = [], [], 0
-    for item_id in items_list:
-        added = len(item_id) + (1 if current else 0)
-        if current and (len(current) >= max_items or current_len + added > max_chars):
-            batches.append(current)
-            current, current_len = [], 0
-            added = len(item_id)
-        current.append(item_id)
-        current_len += added
-    if current:
-        batches.append(current)
-    return batches
+def fetch_prices_for_variants(all_variants, now_utc):
+    """Собирает свежие цены заготовок в Caerleon и buy orders Black Market."""
+    caerleon_sell = {}
+    bm_buy = {}
+    batches = build_url_batches(all_variants)
+
+    for index, batch in enumerate(batches, 1):
+        url = f"{AODP_BASE}/prices/{','.join(batch)}.json"
+        try:
+            rows = request_json(
+                url,
+                params={"locations": "Caerleon,Black Market", "qualities": "1,2,3"},
+                timeout=REQUEST_TIMEOUT,
+            )
+            for row in rows:
+                city = row.get("city")
+                item_id = row.get("item_id")
+                quality = int(row.get("quality") or 1)
+                if not item_id or quality not in (1, 2, 3):
+                    continue
+
+                if city == "Caerleon":
+                    price = int(row.get("sell_price_min") or 0)
+                    age = age_minutes(row.get("sell_price_min_date"), now_utc)
+                    if price > 0 and age <= MAX_PRICE_AGE_MIN:
+                        caerleon_sell[(item_id, quality)] = (price, age)
+                elif city == "Black Market":
+                    price = int(row.get("buy_price_max") or 0)
+                    age = age_minutes(row.get("buy_price_max_date"), now_utc)
+                    if price > 0 and age <= MAX_PRICE_AGE_MIN:
+                        bm_buy[(item_id, quality)] = (price, age)
+        except Exception as exc:
+            print(f"[Prices Batch {index}/{len(batches)} Error] {exc}")
+        time.sleep(REQUEST_GAP_SEC)
+
+    return caerleon_sell, bm_buy
 
 
-# ================= TELEGRAM =================
+def fetch_black_market_history(item_ids):
+    """Получает дневной объём и среднюю цену по Black Market для кандидатов."""
+    history_map = {}
+    unique_ids = sorted(set(item_ids))
+    batches = build_url_batches(unique_ids)
+
+    for index, batch in enumerate(batches, 1):
+        url = f"{AODP_BASE}/history/{','.join(batch)}.json"
+        try:
+            rows = request_json(
+                url,
+                params={"locations": "Black Market", "time-scale": 24, "qualities": "1,2,3"},
+                timeout=REQUEST_TIMEOUT,
+            )
+            for entry in rows:
+                item_id = entry.get("item_id")
+                quality = int(entry.get("quality") or 1)
+                # В API поле локации может называться location; запрос уже ограничен Black Market.
+                location = entry.get("location") or entry.get("city")
+                if location and location not in ("Black Market", "3003"):
+                    continue
+                data = entry.get("data") or []
+                if not item_id or not data:
+                    continue
+                # Берём последнюю непустую дневную запись, а не полагаемся на порядок массива.
+                valid = [point for point in data if point.get("timestamp") is not None]
+                if not valid:
+                    valid = data
+                latest = max(valid, key=lambda point: point.get("timestamp", 0))
+                volume = int(latest.get("item_count") or 0)
+                average_price = int(latest.get("avg_price") or 0)
+                history_map[(item_id, quality)] = (volume, average_price)
+        except Exception as exc:
+            print(f"[BM History Batch {index}/{len(batches)} Error] {exc}")
+        time.sleep(REQUEST_GAP_SEC)
+
+    return history_map
+
+
+def format_silver(value):
+    return f"{int(value):,}".replace(",", " ")
+
 
 def send_tg_message(message):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("[TG] Не заданы TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID")
+        print("[TG] Не заданы TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID")
         return False
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    # Messages are built as complete HTML blocks; avoid splitting tags mid-message.
+    # Сообщение строится из HTML. Делим только по границам блоков, чтобы не порвать теги.
     chunks = []
     current = ""
-    for block in message.split("\n\n"):
-        candidate = f"{current}\n\n{block}" if current else block
-        if len(candidate) > 3800 and current:
+    for part in message.split("\n\n---BLOCK---\n\n"):
+        if current and len(current) + len(part) + 2 > 3800:
             chunks.append(current)
-            current = block
+            current = part
         else:
-            current = candidate
+            current = f"{current}\n\n{part}" if current else part
     if current:
         chunks.append(current)
 
@@ -249,18 +313,13 @@ def send_tg_message(message):
         try:
             response = session.post(
                 url,
-                json={
-                    "chat_id": TELEGRAM_CHAT_ID,
-                    "text": chunk,
-                    "parse_mode": "HTML",
-                    "disable_web_page_preview": True,
-                },
+                json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True},
                 timeout=20,
             )
             response.raise_for_status()
-            payload = response.json()
-            if not payload.get("ok"):
-                raise RuntimeError(str(payload))
+            result = response.json()
+            if not result.get("ok"):
+                raise RuntimeError(result.get("description", "Telegram API вернул ok=false"))
             time.sleep(0.4)
         except Exception as exc:
             success = False
@@ -268,283 +327,220 @@ def send_tg_message(message):
     return success
 
 
-# ================= STAGE 1: PRICE SCAN =================
+def build_telegram_report(verified, candidates_count, elapsed, materials):
+    quality_names = {1: "Обычное", 2: "Хорошее", 3: "Выдающееся"}
+    material_names = {"RUNE": "Руны", "SOUL": "Души", "RELIC": "Реликвии"}
+    top_crafts = verified[:15]
 
-def active_cities():
-    if ALLOW_CAERLEON:
-        return list(CITIES)
-    return [city for city in CITIES if city not in ("Caerleon", "Black Market")]
+    header = (
+        f"🔨 <b>Caerleon → Black Market: крафтовый арбитраж</b>\n"
+        f"⏱ Скан: <b>{elapsed:.1f} сек.</b> | Проверено кандидатов: <b>{candidates_count}</b>\n"
+        f"✅ Ликвидных вариантов: <b>{len(verified)}</b>\n"
+        f"📦 В отчёте: <b>{len(top_crafts)}</b> лучших вариантов"
+    )
+    blocks = [header]
 
+    shopping_list = {}
+    total_batch_profit = 0
+    total_batch_cost = 0
 
-def stage1_scan_all_prices():
-    """Download current price snapshots in batches and create route candidates."""
-    cities = active_cities()
-    locations_str = ",".join(cities)
-    batches = build_url_batches(all_tradeable_items)
-    now_utc = datetime.now(timezone.utc)
-    market_map = {}
+    for deal in top_crafts:
+        base_id = deal["base_id"]
+        name = html.escape(item_names_ru.get(base_id, base_id))
+        quality_label = quality_names.get(deal["qual"], "")
+        from_enchant = deal["from_e"]
+        to_enchant = deal["to_e"]
+        enchant_label = f"{deal['tier']}.{from_enchant} → {deal['tier']}.{to_enchant}"
 
-    for idx, batch in enumerate(batches, 1):
-        item_path = ",".join(batch)
-        url = f"{AODP_BASE}/prices/{item_path}.json"
-        params = {"locations": locations_str, "qualities": "1,2,3"}
-        try:
-            response = api_get(url, params=params, timeout=45)
-            rows = response.json()
-            for row in rows if isinstance(rows, list) else []:
-                city = row.get("city")
-                item_id = row.get("item_id")
-                if city not in cities or not item_id:
-                    continue
+        block = (
+            f"⚔️ <b>{html.escape(enchant_label)} | {name}</b> ({quality_label})\n"
+            f"🛒 Заготовка в Caerleon: <b>{format_silver(deal['item_buy_price'])}</b> серебра "
+            f"(данные {deal['buy_age']} мин.)\n"
+            f"🔮 Материалы: {html.escape(deal['mats_desc'])} = "
+            f"<b>{format_silver(deal['mats_cost'])}</b>\n"
+            f"💵 Себестоимость: <b>{format_silver(deal['total_cost'])}</b>\n"
+            f"☠️ Buy Order Black Market: <b>{format_silver(deal['bm_sell_price'])}</b> "
+            f"(данные {deal['bm_age']} мин.)\n"
+            f"💰 <b>Прибыль: +{format_silver(deal['profit_silver'])} серебра "
+            f"(+{deal['profit_pct']:.1f}%)</b>\n"
+            f"📊 Объём за сутки: <b>{deal['daily_vol']} шт.</b> "
+            f"(средняя цена {format_silver(deal['avg_24h'])})"
+        )
+        blocks.append(block)
 
-                quality = int(row.get("quality") or 1)
-                sell_price = int(row.get("sell_price_min") or 0)
-                buy_price = int(row.get("buy_price_max") or 0)
-                sell_age = age_minutes(parse_aodp_time(row.get("sell_price_min_date")), now_utc)
-                buy_age = age_minutes(parse_aodp_time(row.get("buy_price_max_date")), now_utc)
+        total_batch_profit += deal["profit_silver"] * BATCH_MULTIPLIER
+        total_batch_cost += deal["total_cost"] * BATCH_MULTIPLIER
+        for material_type in deal["req_mats"]:
+            key = (deal["tier"], material_type)
+            shopping_list[key] = shopping_list.get(key, 0) + deal["mat_qty"] * BATCH_MULTIPLIER
 
-                if sell_age > MAX_PRICE_AGE_MIN and buy_age > MAX_PRICE_AGE_MIN:
-                    continue
-
-                market_map.setdefault((item_id, quality), {})[city] = {
-                    "sell_min": sell_price if sell_age <= MAX_PRICE_AGE_MIN else 0,
-                    "sell_age": sell_age,
-                    "buy_max": buy_price if buy_age <= MAX_PRICE_AGE_MIN else 0,
-                    "buy_age": buy_age,
-                }
-        except Exception as exc:
-            print(f"[Stage 1 Batch {idx}/{len(batches)} Error] {exc}")
-        time.sleep(0.65)
-
-    candidates = []
-    for (item_id, quality), city_data in market_map.items():
-        buy_options = [
-            (city, data["sell_min"], data["sell_age"])
-            for city, data in city_data.items()
-            if city != "Black Market" and 0 < data["sell_min"] <= MAX_BUY_PRICE
+    if shopping_list:
+        summary = [
+            f"🧾 <b>Список материалов на партию</b> (по {BATCH_MULTIPLIER} шт. каждого из {len(top_crafts)} вариантов):"
         ]
-        if not buy_options:
-            continue
-        buy_city, buy_price, buy_age = min(buy_options, key=lambda item: item[1])
+        total_material_cost = 0
+        for (tier, material_type), quantity in sorted(shopping_list.items()):
+            price, age = materials.get((tier, material_type), (0, 9999))
+            cost = quantity * price
+            total_material_cost += cost
+            label = material_names.get(material_type, material_type)
+            summary.append(
+                f"• <b>[{tier}] {label}:</b> {quantity:,} шт. × {format_silver(price)} = "
+                f"<b>{format_silver(cost)}</b> серебра (цена {age} мин.)"
+            )
+        summary.extend([
+            f"\n🧮 Материалы по текущим ценам: <b>{format_silver(total_material_cost)}</b>",
+            f"💵 Бюджет на заготовки и материалы: <b>{format_silver(total_batch_cost)}</b>",
+            f"📈 Ожидаемая прибыль партии: <b>+{format_silver(total_batch_profit)}</b>",
+            "⚠️ Расчёт предполагает, что все указанные Buy Orders исполнятся по показанной цене."
+        ])
+        blocks.append("\n".join(summary))
 
-        for sell_city, data in city_data.items():
-            if sell_city == buy_city:
-                continue
-
-            possible_sales = []
-            if data["buy_max"] > 0:
-                net = int(data["buy_max"] * TAX_INSTANT_SELL)
-                possible_sales.append((net, data["buy_max"], "Мгновенно в Buy Order", data["buy_age"]))
-            if sell_city != "Black Market" and data["sell_min"] > 0:
-                net = int(data["sell_min"] * TAX_SELL_ORDER)
-                possible_sales.append((net, data["sell_min"], "Продажа Sell Order", data["sell_age"]))
-
-            for net_revenue, gross_sell_price, mode, sell_age in possible_sales:
-                profit_silver = net_revenue - buy_price
-                profit_pct = (profit_silver / buy_price) * 100 if buy_price else 0
-                if profit_pct < MIN_PROFIT_PCT or profit_silver < MIN_PROFIT_SILVER:
-                    continue
-
-                candidates.append({
-                    "item_id": item_id,
-                    "quality": quality,
-                    "buy_city": buy_city,
-                    "sell_city": sell_city,
-                    "buy_price": buy_price,
-                    "sell_price": gross_sell_price,
-                    "net_revenue": net_revenue,
-                    "profit_silver": profit_silver,
-                    "profit_pct": profit_pct,
-                    "buy_age": buy_age,
-                    "sell_age": sell_age,
-                    "mode": mode,
-                })
-
-    candidates.sort(key=lambda deal: (deal["profit_pct"], deal["profit_silver"]), reverse=True)
-    return candidates
+    return "\n\n---BLOCK---\n\n".join(blocks)
 
 
-# ================= STAGE 2: HISTORY / LIQUIDITY CHECK =================
-
-def stage2_verify_liquidity(candidates):
-    """Verify candidate destination cities against AODP 24-hour sales history."""
-    if not candidates:
-        return []
-
-    # Keep only the best candidates before asking for historical sales data.
-    limited = candidates[:MAX_CANDIDATES_FOR_HISTORY]
-    item_ids = sorted({deal["item_id"] for deal in limited})
-    cities = active_cities()
-    history_map = {}
-    start_date = (datetime.now(timezone.utc) - timedelta(days=2)).date().isoformat()
-
-    batches = build_url_batches(item_ids, max_items=HISTORY_BATCH_SIZE, max_chars=3000)
-    for idx, batch in enumerate(batches, 1):
-        item_path = ",".join(batch)
-        url = f"{AODP_BASE}/history/{item_path}.json"
-        params = {
-            "locations": ",".join(cities),
-            "qualities": "1,2,3",
-            "date": start_date,
-            "time-scale": "1",
-        }
-        try:
-            response = api_get(url, params=params, timeout=45)
-            records = response.json()
-            for record in records if isinstance(records, list) else []:
-                item_id = record.get("item_id")
-                city = record.get("location") or record.get("city")
-                quality = int(record.get("quality") or 1)
-                if not item_id or not city:
-                    continue
-                data_rows = record.get("data") or record.get("history") or []
-                cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-                total_count = 0
-                weighted_price = 0.0
-                for point in data_rows:
-                    count = int(point.get("item_count") or point.get("itemCount") or 0)
-                    avg_price = float(point.get("avg_price") or point.get("avgPrice") or 0)
-                    stamp = parse_aodp_time(point.get("timestamp") or point.get("time"))
-                    if stamp and stamp < cutoff:
-                        continue
-                    if count > 0:
-                        total_count += count
-                        weighted_price += avg_price * count
-                avg_24h = weighted_price / total_count if total_count else 0
-                history_map[(item_id, city, quality)] = {
-                    "daily_vol": total_count,
-                    "avg_24h": int(avg_24h),
-                }
-        except Exception as exc:
-            print(f"[Stage 2 Batch {idx}/{len(batches)} Error] {exc}")
-        time.sleep(0.65)
-
-    verified = []
-    for deal in limited:
-        stats = history_map.get((deal["item_id"], deal["sell_city"], deal["quality"]))
-        if not stats:
-            continue
-        if stats["daily_vol"] < MIN_DAILY_VOLUME:
-              verified = []
-    for deal in limited:
-        stats = history_map.get((deal["item_id"], deal["sell_city"], deal["quality"]))
-        if not stats:
-            continue
-        if stats["daily_vol"] < MIN_DAILY_VOLUME:
-            continue
-        # --- ВСТАВИТЬ ЭТИ 2 СТРОКИ ---
-        if stats["avg_24h"] <= 0 or deal["sell_price"] > stats["avg_24h"] * 1.6:
-            continue
-        # ----------------------------
-        checked = dict(deal)
-        checked.update(stats)
-        verified.append(checked)
-        continue
-        checked = dict(deal)
-        checked.update(stats)
-        verified.append(checked)
-
-    verified.sort(key=lambda deal: (deal["profit_pct"], deal["daily_vol"]), reverse=True)
-    return verified
-
-
-# ================= FULL SCAN / REPORT =================
-
-def format_silver(value):
-    return f"{int(value):,}".replace(",", " ")
-
-
-def run_full_scan():
+def scan_caerleon_crafting():
     if not scan_lock.acquire(blocking=False):
-        print("[Scanner] Предыдущий скан еще выполняется — пропускаю запуск.")
+        print("[Craft] Предыдущий скан ещё выполняется — пропускаю запуск.")
         return
 
-    started = time.time()
+    start_ts = time.time()
     try:
-        if not all_tradeable_items:
-            load_full_game_catalog()
+        if not base_items_list:
+            load_catalog()
 
-        print(f"[Scanner] Начинаю скан {len(all_tradeable_items)} предметов...")
-        candidates = stage1_scan_all_prices()
-        print(f"[Scanner] Этап 1: кандидатов после расчета маржи: {len(candidates)}")
+        now_utc = datetime.now(timezone.utc)
+        materials = fetch_materials_prices()
+        if not materials:
+            raise RuntimeError("Нет свежих цен на руны/души/реликвии в Caerleon. Откройте их рынок с запущенным AODP-клиентом.")
 
-        verified_deals = stage2_verify_liquidity(candidates)
-        elapsed = round(time.time() - started, 1)
+        all_variants = [
+            build_variant_id(base_id, enchant)
+            for base_id in base_items_list
+            for enchant in (0, 1, 2, 3)
+        ]
+        status_info["variants_scanned"] = len(all_variants)
+        caerleon_sell, bm_buy = fetch_prices_for_variants(all_variants, now_utc)
 
-        status_info.update({
-            "status": "running",
-            "last_scan": datetime.now(timezone.utc).isoformat(),
-            "scan_duration_sec": elapsed,
-            "last_signals_count": len(verified_deals),
-            "last_error": None,
-        })
-        print(f"[Scanner] Готово за {elapsed}с. Подтвержденных ликвидных сделок: {len(verified_deals)}")
-
-        if not verified_deals:
-            send_tg_message(
-                "🛰️ <b>Albion EU: скан рынка завершён</b>\n"
-                f"⏱️ Время: <b>{elapsed} сек.</b>\n"
-                "Пока нет маршрутов, прошедших фильтры прибыли и ликвидности."
-            )
-            return
-
-        # One best route per item (quality is retained in the result).
-        seen_items = set()
-        top_deals = []
-        for deal in verified_deals:
-            key = (deal["item_id"], deal["quality"])
-            if key in seen_items:
-                continue
-            seen_items.add(key)
-            top_deals.append(deal)
-            if len(top_deals) >= 15:
-                break
-
-        header = (
-            "🛰️ <b>Albion EU: полный скан рынка</b>\n"
-            f"📚 Предметов в каталоге: <b>{len(all_tradeable_items)}</b>\n"
-            f"⏱️ Скан за: <b>{elapsed} сек.</b> | Ликвидных связок: <b>{len(verified_deals)}</b>"
+        # Переходы зачарования и требуемые материалы сохраняют исходную логику.
+        transitions = (
+            (0, 1, ("RUNE",)),
+            (1, 2, ("SOUL",)),
+            (2, 3, ("RELIC",)),
+            (0, 2, ("RUNE", "SOUL")),
         )
-        blocks = [header]
-        for deal in top_deals:
-            item_name = html.escape(item_names_ru.get(deal["item_id"], deal["item_id"]))
-            quality_name = QUAL_NAMES.get(deal["quality"], "")
-            buy_city = html.escape(CITY_RU.get(deal["buy_city"], deal["buy_city"]))
-            sell_city = html.escape(CITY_RU.get(deal["sell_city"], deal["sell_city"]))
-            mode = html.escape(deal["mode"])
-            blocks.append(
-                f"📦 <b>{item_name}</b> ({html.escape(quality_name)})\n"
-                f"🏷️ Тип: <b>{mode}</b>\n"
-                f"🟢 Купить: <b>{buy_city}</b> — <b>{format_silver(deal['buy_price'])}</b> 🥈 "
-                f"(обновлено {deal['buy_age']} мин. назад)\n"
-                f"🔴 Продать: <b>{sell_city}</b> — <b>{format_silver(deal['sell_price'])}</b> 🥈 "
-                f"(обновлено {deal['sell_age']} мин. назад)\n"
-                f"💰 Профит после комиссии: <b>+{format_silver(deal['profit_silver'])}</b> 🥈 "
-                f"(<b>+{deal['profit_pct']:.1f}%</b>)\n"
-                f"📊 Продано за 24 ч.: <b>{deal['daily_vol']}</b> шт. "
-                f"(средняя цена: <b>{format_silver(deal['avg_24h'])}</b> 🥈)"
-            )
 
-        send_tg_message("\n\n━━━━━━━━━━━━━━\n\n".join(blocks))
+        candidates = []
+        for base_id in base_items_list:
+            tier = base_id.split("_")[0]
+            material_quantity = get_enchant_material_count(base_id)
+            for from_enchant, to_enchant, required_materials in transitions:
+                material_cost = 0
+                material_descriptions = []
+                missing_material = False
 
+                for material_type in required_materials:
+                    material_info = materials.get((tier, material_type))
+                    if not material_info:
+                        missing_material = True
+                        break
+                    material_price, _material_age = material_info
+                    material_cost += material_price * material_quantity
+                    ru_name = {"RUNE": "рун", "SOUL": "душ", "RELIC": "реликвий"}[material_type]
+                    material_descriptions.append(
+                        f"{material_quantity} {ru_name} по {format_silver(material_price)}"
+                    )
+
+                if missing_material:
+                    continue
+
+                source_id = build_variant_id(base_id, from_enchant)
+                destination_id = build_variant_id(base_id, to_enchant)
+                for quality in (1, 2, 3):
+                    source_data = caerleon_sell.get((source_id, quality))
+                    destination_data = bm_buy.get((destination_id, quality))
+                    if not source_data or not destination_data:
+                        continue
+
+                    item_buy_price, buy_age = source_data
+                    bm_sell_price, bm_age = destination_data
+                    total_cost = item_buy_price + material_cost
+                    if total_cost <= 0:
+                        continue
+
+                    net_revenue = bm_sell_price * BM_TAX_MULTIPLIER
+                    profit_silver = net_revenue - total_cost
+                    profit_pct = (profit_silver / total_cost) * 100.0
+                    if profit_silver < MIN_PROFIT_SILVER or profit_pct < MIN_PROFIT_PCT:
+                        continue
+
+                    candidates.append({
+                        "base_id": base_id,
+                        "dst_id": destination_id,
+                        "tier": tier,
+                        "from_e": from_enchant,
+                        "to_e": to_enchant,
+                        "qual": quality,
+                        "mat_qty": material_quantity,
+                        "req_mats": required_materials,
+                        "item_buy_price": item_buy_price,
+                        "buy_age": buy_age,
+                        "mats_desc": " + ".join(material_descriptions),
+                        "mats_cost": material_cost,
+                        "total_cost": total_cost,
+                        "bm_sell_price": bm_sell_price,
+                        "bm_age": bm_age,
+                        "profit_silver": int(profit_silver),
+                        "profit_pct": profit_pct,
+                    })
+
+        # Проверка фактического дневного объёма на Black Market.
+        verified = []
+        history_map = {}
+        if candidates:
+            history_map = fetch_black_market_history([candidate["dst_id"] for candidate in candidates])
+
+        for candidate in candidates:
+            volume, average_price = history_map.get((candidate["dst_id"], candidate["qual"]), (0, 0))
+            if volume < MIN_DAILY_VOLUME or average_price <= 0:
+                continue
+            # Защита от подозрительно высокого Buy Order относительно дневной средней.
+            if candidate["bm_sell_price"] > average_price * 1.6:
+                continue
+            candidate["daily_vol"] = volume
+            candidate["avg_24h"] = average_price
+            verified.append(candidate)
+
+        verified.sort(key=lambda item: item["profit_silver"], reverse=True)
+        elapsed = round(time.time() - start_ts, 1)
+        kyiv_now = datetime.now(ZoneInfo("Europe/Kyiv"))
+        status_info["last_scan"] = kyiv_now.strftime("%Y-%m-%d %H:%M:%S Kyiv")
+        status_info["scan_duration_sec"] = elapsed
+        status_info["signals_found"] = len(verified)
+        status_info["last_error"] = None
+        status_info["status"] = "running"
+
+        print(f"[Craft] Скан завершён за {elapsed} сек. Кандидатов: {len(candidates)}, ликвидных: {len(verified)}")
+        if verified:
+            report = build_telegram_report(verified, len(candidates), elapsed, materials)
+            send_tg_message(report)
+        else:
+            print("[Craft] Подходящих ликвидных крафтов не найдено.")
+
+    except Exception as exc:
+        status_info["last_error"] = str(exc)
+        status_info["status"] = "error"
+        raise
     finally:
         scan_lock.release()
 
 
 def worker_loop():
-    status_info["status"] = "loading_catalog"
-    try:
-        load_full_game_catalog()
-    except Exception as exc:
-        status_info["last_error"] = str(exc)
-        status_info["status"] = "catalog_error"
-        print(f"[Catalog Error] {exc}")
-
     while True:
         try:
-            if not all_tradeable_items:
-                load_full_game_catalog()
-            run_full_scan()
+            if not base_items_list:
+                load_catalog()
+            scan_caerleon_crafting()
         except Exception as exc:
             status_info["last_error"] = str(exc)
             status_info["status"] = "error"
@@ -552,14 +548,12 @@ def worker_loop():
         time.sleep(POLL_INTERVAL_SEC)
 
 
-# ================= HEALTH CHECK =================
-
 @app.route("/")
 @app.route("/health")
 def health():
     return jsonify({
         "status": status_info.get("status", "running"),
-        "scanner": "Albion EU Full Market Arbitrage",
+        "mode": "Caerleon Enchant -> Black Market",
         "stats": status_info,
     }), 200
 
