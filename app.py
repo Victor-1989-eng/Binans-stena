@@ -290,13 +290,23 @@ def format_silver(value):
     return f"{int(value):,}".replace(",", " ")
 
 
+MAIN_KEYBOARD = {
+    "keyboard": [
+        [{"text": "🔍 Скан сейчас"}, {"text": "📊 Статус"}],
+        [{"text": "▶️ Старт"}, {"text": "⏸️ Стоп"}],
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+bot_active = True
+
+
 def send_tg_message(message):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("[TG] Не заданы TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID")
         return False
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    # Сообщение строится из HTML. Делим только по границам блоков, чтобы не порвать теги.
+    url = "https://" + "api.telegram.org/bot" + f"{TELEGRAM_BOT_TOKEN}/sendMessage"
     chunks = []
     current = ""
     for part in message.split("\n\n---BLOCK---\n\n"):
@@ -309,17 +319,22 @@ def send_tg_message(message):
         chunks.append(current)
 
     success = True
-    for chunk in chunks:
+    for idx, chunk in enumerate(chunks):
+        payload = {
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": chunk,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if idx == len(chunks) - 1:
+            payload["reply_markup"] = MAIN_KEYBOARD
+
         try:
-            response = session.post(
-                url,
-                json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True},
-                timeout=20,
-            )
+            response = session.post(url, json=payload, timeout=20)
             response.raise_for_status()
             result = response.json()
             if not result.get("ok"):
-                raise RuntimeError(result.get("description", "Telegram API вернул ok=false"))
+                raise RuntimeError(result.get("description", "Telegram API error"))
             time.sleep(0.4)
         except Exception as exc:
             success = False
@@ -348,35 +363,36 @@ def build_telegram_report(verified, candidates_count, elapsed, materials):
         base_id = deal["base_id"]
         name = html.escape(item_names_ru.get(base_id, base_id))
         quality_label = quality_names.get(deal["qual"], "")
-        from_enchant = deal["from_e"]
-        to_enchant = deal["to_e"]
-        enchant_label = f"{deal['tier']}.{from_enchant} → {deal['tier']}.{to_enchant}"
+        enchant_label = f"{deal['tier']}.{deal['from_e']} → {deal['tier']}.{deal['to_e']}"
+        rec_qty = max(1, min(BATCH_MULTIPLIER, deal["daily_vol"] // 5))
 
         block = (
             f"⚔️ <b>{html.escape(enchant_label)} | {name}</b> ({quality_label})\n"
+            f"📦 Рекомендуемая партия: <b>{rec_qty} шт.</b> (спрос BM: {deal['daily_vol']} шт/день)\n"
             f"🛒 Заготовка в Caerleon: <b>{format_silver(deal['item_buy_price'])}</b> серебра "
             f"(данные {deal['buy_age']} мин.)\n"
             f"🔮 Материалы: {html.escape(deal['mats_desc'])} = "
             f"<b>{format_silver(deal['mats_cost'])}</b>\n"
-            f"💵 Себестоимость: <b>{format_silver(deal['total_cost'])}</b>\n"
+            f"💵 Себестоимость 1 шт.: <b>{format_silver(deal['total_cost'])}</b>\n"
             f"☠️ Buy Order Black Market: <b>{format_silver(deal['bm_sell_price'])}</b> "
             f"(данные {deal['bm_age']} мин.)\n"
-            f"💰 <b>Прибыль: +{format_silver(deal['profit_silver'])} серебра "
-            f"(+{deal['profit_pct']:.1f}%)</b>\n"
+            f"💰 <b>Прибыль: +{format_silver(deal['profit_silver'])} серебра/шт "
+            f"(+{deal['profit_pct']:.1f}%)</b> | За {rec_qty} шт.: "
+            f"<b>+{format_silver(deal['profit_silver'] * rec_qty)}</b>\n"
             f"📊 Объём за сутки: <b>{deal['daily_vol']} шт.</b> "
             f"(средняя цена {format_silver(deal['avg_24h'])})"
         )
         blocks.append(block)
 
-        total_batch_profit += deal["profit_silver"] * BATCH_MULTIPLIER
-        total_batch_cost += deal["total_cost"] * BATCH_MULTIPLIER
+        total_batch_profit += deal["profit_silver"] * rec_qty
+        total_batch_cost += deal["total_cost"] * rec_qty
         for material_type in deal["req_mats"]:
             key = (deal["tier"], material_type)
-            shopping_list[key] = shopping_list.get(key, 0) + deal["mat_qty"] * BATCH_MULTIPLIER
+            shopping_list[key] = shopping_list.get(key, 0) + deal["mat_qty"] * rec_qty
 
     if shopping_list:
         summary = [
-            f"🧾 <b>Список материалов на партию</b> (по {BATCH_MULTIPLIER} шт. каждого из {len(top_crafts)} вариантов):"
+            f"🧾 <b>Список материалов на рекомендованную партию</b> (топ-{len(top_crafts)} вариантов):"
         ]
         total_material_cost = 0
         for (tier, material_type), quantity in sorted(shopping_list.items()):
@@ -397,9 +413,7 @@ def build_telegram_report(verified, candidates_count, elapsed, materials):
         blocks.append("\n".join(summary))
 
     return "\n\n---BLOCK---\n\n".join(blocks)
-
-
-def scan_caerleon_crafting():
+def scan_caerleon_crafting(notify_empty=False):
     if not scan_lock.acquire(blocking=False):
         print("[Craft] Предыдущий скан ещё выполняется — пропускаю запуск.")
         return
@@ -422,7 +436,6 @@ def scan_caerleon_crafting():
         status_info["variants_scanned"] = len(all_variants)
         caerleon_sell, bm_buy = fetch_prices_for_variants(all_variants, now_utc)
 
-        # Переходы зачарования и требуемые материалы сохраняют исходную логику.
         transitions = (
             (0, 1, ("RUNE",)),
             (1, 2, ("SOUL",)),
@@ -494,7 +507,6 @@ def scan_caerleon_crafting():
                         "profit_pct": profit_pct,
                     })
 
-        # Проверка фактического дневного объёма на Black Market.
         verified = []
         history_map = {}
         if candidates:
@@ -504,7 +516,6 @@ def scan_caerleon_crafting():
             volume, average_price = history_map.get((candidate["dst_id"], candidate["qual"]), (0, 0))
             if volume < MIN_DAILY_VOLUME or average_price <= 0:
                 continue
-            # Защита от подозрительно высокого Buy Order относительно дневной средней.
             if candidate["bm_sell_price"] > average_price * 1.6:
                 continue
             candidate["daily_vol"] = volume
@@ -518,33 +529,86 @@ def scan_caerleon_crafting():
         status_info["scan_duration_sec"] = elapsed
         status_info["signals_found"] = len(verified)
         status_info["last_error"] = None
-        status_info["status"] = "running"
+        status_info["status"] = "running" if bot_active else "paused"
 
         print(f"[Craft] Скан завершён за {elapsed} сек. Кандидатов: {len(candidates)}, ликвидных: {len(verified)}")
         if verified:
             report = build_telegram_report(verified, len(candidates), elapsed, materials)
             send_tg_message(report)
-        else:
-            print("[Craft] Подходящих ликвидных крафтов не найдено.")
+        elif notify_empty:
+            send_tg_message(f"ℹ️ Скан завершён за {elapsed} сек. Выгодных рецептов сейчас не найдено.")
 
     except Exception as exc:
         status_info["last_error"] = str(exc)
         status_info["status"] = "error"
-        raise
+        if notify_empty:
+            send_tg_message(f"⚠️ {html.escape(str(exc))}")
+        print(f"[Scan Error] {exc}")
     finally:
         scan_lock.release()
 
 
-def worker_loop():
+def telegram_command_listener():
+    global bot_active
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+
+    base_url = "https://" + "api.telegram.org/bot" + TELEGRAM_BOT_TOKEN
+    offset = 0
+    try:
+        u = session.get(f"{base_url}/getUpdates", params={"timeout": 1}, timeout=10).json().get("result") or []
+        if u:
+            offset = u[-1]["update_id"] + 1
+    except Exception:
+        pass
+
     while True:
         try:
-            if not base_items_list:
-                load_catalog()
-            scan_caerleon_crafting()
-        except Exception as exc:
-            status_info["last_error"] = str(exc)
-            status_info["status"] = "error"
-            print(f"[Worker Error] {exc}")
+            resp = session.get(f"{base_url}/getUpdates", params={"offset": offset, "timeout": 25}, timeout=35).json()
+            for upd in resp.get("result") or []:
+                offset = upd["update_id"] + 1
+                msg = upd.get("message") or {}
+                if str(msg.get("chat", {}).get("id", "")) != str(TELEGRAM_CHAT_ID):
+                    continue
+                txt = (msg.get("text") or "").strip().lower()
+
+                if txt.startswith("/start") or txt in ("старт", "▶️ старт"):
+                    bot_active = True
+                    status_info["status"] = "running"
+                    send_tg_message("▶️ <b>Мониторинг запущен!</b> Запускаю скан...")
+                    threading.Thread(target=scan_caerleon_crafting, args=(True,), daemon=True).start()
+                elif txt.startswith("/stop") or txt in ("стоп", "соп", "⏸️ стоп"):
+                    bot_active = False
+                    status_info["status"] = "paused"
+                    send_tg_message("⏸️ <b>Мониторинг поставлен на паузу.</b>")
+                elif txt.startswith("/scan") or txt in ("скан", "🔍 скан сейчас"):
+                    if scan_lock.locked():
+                        send_tg_message("⏳ Скан уже идёт, подождите окончания.")
+                    else:
+                        send_tg_message("🔍 Запускаю ручной скан рынка...")
+                        threading.Thread(target=scan_caerleon_crafting, args=(True,), daemon=True).start()
+                elif txt.startswith("/status") or txt in ("статус", "📊 статус"):
+                    st = "🟢 Активен" if bot_active else "⏸️ Пауза"
+                    send_tg_message(
+                        f"📊 <b>Статус:</b> {st}\n"
+                        f"🕒 Последний скан: <code>{status_info['last_scan']}</code> ({status_info['scan_duration_sec']} сек.)\n"
+                        f"🎯 Найдено связок: {status_info['signals_found']}"
+                    )
+        except Exception:
+            time.sleep(5)
+
+
+def worker_loop():
+    while True:
+        if bot_active:
+            try:
+                if not base_items_list:
+                    load_catalog()
+                scan_caerleon_crafting(notify_empty=False)
+            except Exception as exc:
+                status_info["last_error"] = str(exc)
+                status_info["status"] = "error"
+                print(f"[Worker Error] {exc}")
         time.sleep(POLL_INTERVAL_SEC)
 
 
@@ -559,6 +623,7 @@ def health():
 
 
 if __name__ == "__main__":
+    threading.Thread(target=telegram_command_listener, daemon=True).start()
     threading.Thread(target=worker_loop, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
