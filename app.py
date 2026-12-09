@@ -1,15 +1,12 @@
-import html
+import requestsimport html
 import os
 import threading
 import time
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
-
-import requests
 from flask import Flask, jsonify
 
 # ================= КОНФИГУРАЦИЯ =================
-
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
