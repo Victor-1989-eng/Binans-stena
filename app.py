@@ -62,18 +62,29 @@ def load_catalog():
             r = session.get(url, timeout=45)
             r.raise_for_status()
             bases, names = set(), {}
-            for e in r.json():
-                if not isinstance(e, dict): continue
-                uid = e.get("UniqueName")
-                if not uid or "@" in uid or uid.split("_")[0] not in ALLOWED_TIERS: continue
-                if any(b in uid for b in EXCLUDED_KEYWORDS) or not any(g in uid for g in ENCHANTABLE_KEYWORDS): continue
-                if get_enchant_material_count(uid) == 0: continue
-                loc = e.get("LocalizedNames") or {}
-                bases.add(uid)
-                names[uid] = str(loc.get("RU-RU") or loc.get("EN-US") or uid)
+            if url.endswith(".txt"):
+                for line in r.text.splitlines():
+                    parts = [p.strip() for p in line.split(":")]
+                    if len(parts) < 2: continue
+                    uid = parts[1]
+                    ru_name = parts[2] if len(parts) > 2 and parts[2] else uid
+                    if "@" in uid or uid.split("_")[0] not in ALLOWED_TIERS: continue
+                    if any(b in uid for b in EXCLUDED_KEYWORDS) or not any(g in uid for g in ENCHANTABLE_KEYWORDS): continue
+                    if get_enchant_material_count(uid) == 0: continue
+                    bases.add(uid); names[uid] = ru_name
+            else:
+                for e in r.json():
+                    if not isinstance(e, dict): continue
+                    uid = e.get("UniqueName")
+                    if not uid or "@" in uid or uid.split("_")[0] not in ALLOWED_TIERS: continue
+                    if any(b in uid for b in EXCLUDED_KEYWORDS) or not any(g in uid for g in ENCHANTABLE_KEYWORDS): continue
+                    if get_enchant_material_count(uid) == 0: continue
+                    loc = e.get("LocalizedNames") or {}
+                    bases.add(uid); names[uid] = str(loc.get("RU-RU") or loc.get("EN-US") or uid)
             if bases:
                 base_items_list, item_names_ru = sorted(bases), names
                 status_info["base_items_count"] = len(base_items_list)
+                status_info["last_error"] = None
                 return
         except Exception as exc:
             print(f"[Catalog Error] {exc}")
