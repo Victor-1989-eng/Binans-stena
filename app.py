@@ -20,11 +20,7 @@ AODP_BASE = f"https://{AODP_REGION}.albion-online-data.com/api/v2/stats"
 
 # Пять королевских городов. Caerleon и Black Market намеренно не используются.
 CITIES = (
-    "Bridgewatch",
-    "Martlock",
     "Thetford",
-    "Fort Sterling",
-    "Lymhurst",
 )
 
 CATALOG_URLS = (
