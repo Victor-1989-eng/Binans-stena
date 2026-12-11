@@ -28,9 +28,9 @@ POLL_INTERVAL_SEC = 300       # Пауза после полного скани�
 MIN_PROFIT_SILVER = 5000      # Минимальная прибыль с 1 вещи после налога Black Market
 MIN_PROFIT_PCT = 12.0         # Минимальная рентабельность
 MIN_DAILY_VOLUME = 10         # Минимальный объём продаж за сутки по истории AODP
-MAX_PRICE_AGE_MIN = 60        # Максимальный возраст цены
+MAX_PRICE_AGE_MIN = 90        # Максимальный возраст цены
 BATCH_MULTIPLIER = 3          # Сколько штук каждой позиции планируется за заход
-BM_TAX_MULTIPLIER = 0.96      # 4% налог: предполагается Premium
+BM_TAX_MULTIPLIER = 0.90      # 4% налог: предполагается Premium
 
 ALLOWED_TIERS = ("T4", "T5", "T6", "T7", "T8")
 ENCHANTABLE_KEYWORDS = (
@@ -41,7 +41,7 @@ ENCHANTABLE_KEYWORDS = (
 EXCLUDED_KEYWORDS = (
     "UNIQUE", "SKIN", "AVATAR", "FURNITURE", "DECORATION",
     "QUEST", "TROPHY", "JOURNAL", "TREASURE", "VANITY", "TRASH",
-    "CRYSTAL", "ROYAL", "FACTION_TOKEN", "AVALON",
+    "CRYSTAL", "FACTION_TOKEN", "AVALON",
 )
 
 # AODP документирует лимит 100 запросов/мин. Держим запас и отправляем
