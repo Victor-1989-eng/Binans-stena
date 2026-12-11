@@ -18,7 +18,7 @@ if AODP_REGION not in {"europe", "west", "east"}:
 AODP_BASE = f"https://{AODP_REGION}.albion-online-data.com/api/v2/stats"
 
 SOURCE_CITY = "Thetford"
-DESTINATION_CITY = "Black Market"
+DESTINATION_CITY = "Bridgewatch"
 POLL_INTERVAL_SEC = 300
 MIN_PROFIT_SILVER = 5000
 MIN_PROFIT_PCT = 12.0
