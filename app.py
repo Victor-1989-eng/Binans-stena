@@ -435,8 +435,8 @@ def scan_caerleon_crafting(notify_empty=False):
         ]
         status_info["variants_scanned"] = len(all_variants)
         caerleon_sell, bm_buy = fetch_prices_for_variants(all_variants, now_utc)
-
-       transitions = (
+        
+        transitions = (
             (0, 0, ()),
             (1, 1, ()),
             (2, 2, ()),
