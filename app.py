@@ -436,12 +436,17 @@ def scan_caerleon_crafting(notify_empty=False):
         status_info["variants_scanned"] = len(all_variants)
         caerleon_sell, bm_buy = fetch_prices_for_variants(all_variants, now_utc)
 
-        transitions = (
+       transitions = (
+            (0, 0, ()),
+            (1, 1, ()),
+            (2, 2, ()),
+            (3, 3, ()),
             (0, 1, ("RUNE",)),
             (1, 2, ("SOUL",)),
             (2, 3, ("RELIC",)),
             (0, 2, ("RUNE", "SOUL")),
         )
+
 
         candidates = []
         for base_id in base_items_list:
@@ -498,7 +503,12 @@ def scan_caerleon_crafting(notify_empty=False):
                         "req_mats": required_materials,
                         "item_buy_price": item_buy_price,
                         "buy_age": buy_age,
-                        "mats_desc": " + ".join(material_descriptions),
+                        "mats_desc": (
+                            " + ".join(material_descriptions)
+                            if material_descriptions
+                            else "Без переделки (флип)"
+                        ),
+                        
                         "mats_cost": material_cost,
                         "total_cost": total_cost,
                         "bm_sell_price": bm_sell_price,
